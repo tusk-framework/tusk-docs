@@ -39,6 +39,8 @@ nav:
       - CLI Usage: guides/cli-usage.md
       - Testing: guides/testing.md
       - Authentication: guides/authentication.md
+      - Security Primitives: guides/security.md
+      - Engine SDK & Components: guides/engine-sdk-and-components.md
       - Deployment: guides/deployment.md
 
 exclude_docs: |
