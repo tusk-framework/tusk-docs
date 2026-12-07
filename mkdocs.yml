@@ -12,8 +12,10 @@ theme:
   features:
     - navigation.tabs
     - navigation.sections
+    - navigation.top
     - toc.integrate
     - search.suggest
+    - content.code.copy
 
 nav:
   - Home: index.md
@@ -42,6 +44,10 @@ nav:
       - Security Primitives: guides/security.md
       - Engine SDK & Components: guides/engine-sdk-and-components.md
       - Deployment: guides/deployment.md
+  - Examples & Patterns:
+      - tusk-app Walkthrough: examples/tusk-app-walkthrough.md
+      - TuskPress Reference: examples/tuskpress-architecture.md
+      - Usage Patterns & Recipes: examples/usage-patterns.md
 
 exclude_docs: |
   superpowers/
