@@ -1,45 +1,50 @@
-# Data (Repository)
+# Data Layer (`tusk-data`)
 
-The `tusk-data` component provides database abstraction and repository pattern.
+`tusk-data` integrates **Doctrine DBAL** and **Doctrine ORM** into Tusk's persistent RoadRunner worker lifecycle while preserving clean separation between domain entities, repositories, and transaction boundaries.
 
-## PdoConnection
+---
 
-Resilient PDO wrapper with automatic reconnection:
+## Persistent-Worker Lifecycle
 
-```php
-use Tusk\Data\Driver\Pdo\PdoConnection;
+Because RoadRunner workers handle many requests in a single PHP process, `tusk-data` separates connection ownership from per-request ORM state:
 
-$db = new PdoConnection('mysql:host=localhost;dbname=app', 'user', 'pass');
+1. **`DbalConnectionFactory`** (`scope: 'singleton'`): Shares the underlying Doctrine DBAL `Connection` across requests within a worker.
+2. **`EntityManagerFactory`** (`scope: 'request'`): Provides a fresh `Doctrine\ORM\EntityManagerInterface` per request sharing the singleton `Connection` and ORM `Configuration`. If a request fails and closes its `EntityManager`, the next request receives a new open instance automatically.
+3. **`DoctrineUnitOfWorkAdapter`** (`scope: 'request'`): Bridges `Tusk\Contracts\Data\UnitOfWorkInterface` to Doctrine's `EntityManager` and registers `#[OnRequestEnd]` and `#[OnJobEnd]` lifecycle hooks to clear managed entities cleanly.
+
+---
+
+## Configuration
+
+Configure database connectivity via environment variables:
+
+```env
+DB_DRIVER=pdo_mysql
+DB_HOST=127.0.0.1
+DB_PORT=3306
+DB_NAME=tusk
+DB_USER=app
+DB_PASSWORD=secret
+DB_ENTITY_PATHS=src/Domain
 ```
 
-## AbstractRepository
+For local SQLite development/testing:
 
-Base class for clean data access:
-
-```php
-use Tusk\Data\Repository\AbstractRepository;
-
-class UserRepository extends AbstractRepository
-{
-    public function findByEmail(string $email): ?array
-    {
-        $stmt = $this->connection->prepare('SELECT * FROM users WHERE email = ?');
-        $stmt->execute([$email]);
-        return $stmt->fetch(\PDO::FETCH_ASSOC) ?: null;
-    }
-}
+```env
+DB_DRIVER=pdo_sqlite
+DB_PATH=database/database.sqlite
 ```
 
-## Transactions
+---
 
-```php
-$db->beginTransaction();
-try {
-    // ... operations
-    $db->commit();
-} catch (\Exception $e) {
-    $db->rollback();
-}
+## Schema Migrations
+
+Manage schema evolution with versioned Doctrine migrations through the Framework CLI:
+
+```bash
+php vendor/bin/tusk migrations:diff
+php vendor/bin/tusk migrations:migrate
+php vendor/bin/tusk migrations:status
 ```
 
-*Full documentation coming soon.*
+Production migrations require explicit acknowledgement (`--allow-production`), and `schema:sync` is blocked in production environments.
