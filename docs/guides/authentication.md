@@ -1,430 +1,102 @@
-# Authentication Guide
+# Authentication & Persistent Worker Security
 
-Implement authentication and authorization in your Tusk applications.
-
-## JWT Authentication
-
-### Setup
-
-```bash
-composer require firebase/php-jwt
-```
-
-### JWT Service
-
-```php
-<?php
-
-namespace App\Service;
-
-use Firebase\JWT\JWT;
-use Firebase\JWT\Key;
-
-class JwtService
-{
-    private string $secret;
-    private string $algorithm = 'HS256';
-    
-    public function __construct(string $secret)
-    {
-        $this->secret = $secret;
-    }
-    
-    public function encode(array $payload): string
-    {
-        $payload['iat'] = time();
-        $payload['exp'] = time() + (60 * 60 * 24); // 24 hours
-        
-        return JWT::encode($payload, $this->secret, $this->algorithm);
-    }
-    
-    public function decode(string $token): object
-    {
-        return JWT::decode($token, new Key($this->secret, $this->algorithm));
-    }
-    
-    public function verify(string $token): bool
-    {
-        try {
-            $this->decode($token);
-            return true;
-        } catch (\Exception $e) {
-            return false;
-        }
-    }
-}
-```
-
-### Auth Service
-
-```php
-<?php
-
-namespace App\Service;
-
-use App\Repository\UserRepository;
-
-class AuthService
-{
-    public function __construct(
-        private UserRepository $userRepo,
-        private JwtService $jwt
-    ) {}
-    
-    public function login(string $email, string $password): ?string
-    {
-        $user = $this->userRepo->findByEmail($email);
-        
-        if (!$user || !password_verify($password, $user['password'])) {
-            return null;
-        }
-        
-        return $this->jwt->encode([
-            'user_id' => $user['id'],
-            'email' => $user['email'],
-        ]);
-    }
-    
-    public function verify(string $token): ?array
-    {
-        try {
-            $payload = $this->jwt->decode($token);
-            return $this->userRepo->findById($payload->user_id);
-        } catch (\Exception $e) {
-            return null;
-        }
-    }
-    
-    public function register(array $data): int
-    {
-        $data['password'] = password_hash($data['password'], PASSWORD_BCRYPT);
-        return $this->userRepo->create($data);
-    }
-}
-```
+Tusk applications run inside **long-lived RoadRunner workers**. Unlike traditional PHP-FPM where every request starts with a fresh process, a RoadRunner worker handles thousands of consecutive requests in the same PHP process. Authentication and authorization must therefore be **stateless per request** and never retain user identity or PHP session globals across requests.
 
 ---
 
-## Auth Controller
+## 1. Stateless Request Authentication (`tusk-security`)
+
+Use `Tusk\Security` (`JwtGuard`, `TokenGuard`, `SecurityMiddleware`, `Gate`) with PSR-7 `ServerRequestInterface` attributes:
+
+- `Tusk\Security\Authentication\JwtGuard` implements `StatelessGuardInterface` and authenticates each request via `authenticateRequest(ServerRequestInterface $request)` without mutating shared instance state.
+- `Tusk\Security\Middleware\SecurityMiddleware` is `request`-scoped (`#[Service(scope: 'request')]`), resolves the user for the current request, attaches it as the `Tusk\Security\Contract\UserInterface::class` request attribute, and evaluates `#[Authenticated]` and `#[Can]` attributes.
+
+### Configuring `JwtGuard`
+
+`JwtGuard` validates:
+
+- **Secret strength:** `JWT_SECRET` must be at least **32 bytes**. Missing or short secrets fail closed.
+- **Algorithm allowlist:** Only explicit algorithms (`HS256`, `HS384`, `HS512`, `RS256`, `RS384`, `RS512`, `EdDSA`) are accepted.
+- **Required `exp` claim:** Tokens without an expiration (`exp`) claim are rejected.
+- **Optional `iss` and `aud` validation:** Configure `JWT_ISSUER` and `JWT_AUDIENCE` (or pass `expectedIssuer` / `expectedAudience`) to prevent cross-service token confusion.
 
 ```php
 <?php
+
+declare(strict_types=1);
+
+use Tusk\Security\Authentication\JwtGuard;
+use Tusk\Security\Contract\UserProviderInterface;
+
+$guard = new JwtGuard(
+    provider: $userProvider,
+    algo: 'HS256',
+    allowQueryToken: false,
+    expectedIssuer: 'https://auth.example.com',
+    expectedAudience: 'my-tusk-api',
+);
+```
+
+### Protecting Controllers with Attributes
+
+```php
+<?php
+
+declare(strict_types=1);
 
 namespace App\Controller;
 
+use Psr\Http\Message\ResponseInterface;
+use Psr\Http\Message\ServerRequestInterface;
+use Tusk\Security\Attribute\Authenticated;
+use Tusk\Security\Attribute\Can;
+use Tusk\Security\Contract\UserInterface;
+use Tusk\Web\Attribute\Controller;
 use Tusk\Web\Attribute\Route;
-use Tusk\Web\Http\Request;
 use Tusk\Web\Http\Response;
-use App\Service\AuthService;
 
-class AuthController
+#[Controller('/api/orders')]
+final class OrderController
 {
-    public function __construct(
-        private AuthService $auth
-    ) {}
-    
-    #[Route('/auth/register', methods: ['POST'])]
-    public function register(Request $request): Response
+    #[Route('', methods: ['GET'])]
+    #[Authenticated]
+    public function index(ServerRequestInterface $request): ResponseInterface
     {
-        $data = json_decode($request->getBody(), true);
-        
-        // Validate
-        if (!isset($data['email'], $data['password'], $data['name'])) {
-            return new Response(400, [], json_encode([
-                'error' => 'Missing required fields'
-            ]));
-        }
-        
-        // Register user
-        try {
-            $userId = $this->auth->register($data);
-            
-            return new Response(201, [], json_encode([
-                'id' => $userId,
-                'message' => 'User registered successfully'
-            ]));
-        } catch (\Exception $e) {
-            return new Response(500, [], json_encode([
-                'error' => 'Registration failed'
-            ]));
-        }
+        /** @var UserInterface $user */
+        $user = $request->getAttribute(UserInterface::class);
+
+        return Response::json(['user' => $user->getIdentifier()]);
     }
-    
-    #[Route('/auth/login', methods: ['POST'])]
-    public function login(Request $request): Response
+
+    #[Route('/{id}', methods: ['DELETE'])]
+    #[Authenticated]
+    #[Can('orders.delete')]
+    public function delete(string $id): ResponseInterface
     {
-        $data = json_decode($request->getBody(), true);
-        
-        if (!isset($data['email'], $data['password'])) {
-            return new Response(400, [], json_encode([
-                'error' => 'Email and password required'
-            ]));
-        }
-        
-        $token = $this->auth->login($data['email'], $data['password']);
-        
-        if (!$token) {
-            return new Response(401, [], json_encode([
-                'error' => 'Invalid credentials'
-            ]));
-        }
-        
-        return new Response(200, [], json_encode([
-            'token' => $token
-        ]));
-    }
-    
-    #[Route('/auth/me', methods: ['GET'])]
-    public function me(Request $request): Response
-    {
-        $authHeader = $request->getHeader('Authorization');
-        
-        if (!$authHeader || !str_starts_with($authHeader, 'Bearer ')) {
-            return new Response(401, [], json_encode([
-                'error' => 'Unauthorized'
-            ]));
-        }
-        
-        $token = substr($authHeader, 7);
-        $user = $this->auth->verify($token);
-        
-        if (!$user) {
-            return new Response(401, [], json_encode([
-                'error' => 'Invalid token'
-            ]));
-        }
-        
-        // Remove sensitive data
-        unset($user['password']);
-        
-        return new Response(200, [], json_encode($user));
+        return Response::json(['deleted' => $id]);
     }
 }
 ```
+
+### Container Scope Safety
+
+Tusk's `Container` and `ContainerCompiler` enforce **captive-dependency checks**: a `singleton` or `worker`-scoped service cannot inject a `request` or `job`-scoped service. Always mark per-request guards, unit-of-work adapters, and request-context services as `#[Service(scope: 'request')]`.
 
 ---
 
-## Middleware (Future Feature)
+## 2. Native PHP Sessions in Persistent Workers
 
-```php
-<?php
+If your application uses cookie-based PHP sessions (`$_SESSION`) instead of stateless bearer tokens:
 
-namespace App\Middleware;
-
-use Tusk\Web\Http\Request;
-use Tusk\Web\Http\Response;
-use App\Service\AuthService;
-
-class AuthMiddleware
-{
-    public function __construct(
-        private AuthService $auth
-    ) {}
-    
-    public function handle(Request $request, callable $next): Response
-    {
-        $authHeader = $request->getHeader('Authorization');
-        
-        if (!$authHeader || !str_starts_with($authHeader, 'Bearer ')) {
-            return new Response(401, [], json_encode([
-                'error' => 'Unauthorized'
-            ]));
-        }
-        
-        $token = substr($authHeader, 7);
-        $user = $this->auth->verify($token);
-        
-        if (!$user) {
-            return new Response(401, [], json_encode([
-                'error' => 'Invalid token'
-            ]));
-        }
-        
-        // Attach user to request
-        $request->setAttribute('user', $user);
-        
-        return $next($request);
-    }
-}
-```
+1. **Never** call bare `session_start()` without cleanup — `$_SESSION` and `session_id()` are process-global in PHP and will bleed between consecutive requests on the same RoadRunner worker.
+2. Register `Tusk\Runtime\Session\SessionIsolationMiddleware` in your HTTP middleware pipeline so that every request (including exception paths) commits via `session_write_close()`, clears `$_SESSION = []`, and resets `session_id('')`.
+3. Read session cookies from the PSR-7 request (`$request->getCookieParams()`) and emit cookies with `HttpOnly`, `SameSite=Lax` (or `Strict`), and `Secure` (under HTTPS) on the PSR-7 response (`withAddedHeader('Set-Cookie', ...)`), disabling PHP's implicit `use_cookies` (`session_start(['use_cookies' => false, 'use_strict_mode' => true])`).
 
 ---
 
-## Protected Routes
+## 3. Input Validation & Web Hardening
 
-### Manual Check
-
-```php
-#[Route('/users/{id}', methods: ['PUT'])]
-public function update(Request $request, int $id): Response
-{
-    // Get authenticated user
-    $authHeader = $request->getHeader('Authorization');
-    if (!$authHeader) {
-        return new Response(401, [], json_encode(['error' => 'Unauthorized']));
-    }
-    
-    $token = substr($authHeader, 7);
-    $user = $this->auth->verify($token);
-    
-    if (!$user) {
-        return new Response(401, [], json_encode(['error' => 'Invalid token']));
-    }
-    
-    // Check authorization
-    if ($user['id'] !== $id && !$user['is_admin']) {
-        return new Response(403, [], json_encode(['error' => 'Forbidden']));
-    }
-    
-    // Update user
-    $data = json_decode($request->getBody(), true);
-    $this->userRepo->update($id, $data);
-    
-    return new Response(200, [], json_encode(['message' => 'Updated']));
-}
-```
-
----
-
-## Role-Based Access Control (RBAC)
-
-### User Roles
-
-```php
-class UserRepository extends AbstractRepository
-{
-    public function findWithRoles(int $userId): array
-    {
-        $user = $this->findById($userId);
-        
-        $stmt = $this->connection->prepare('
-            SELECT r.name FROM roles r
-            INNER JOIN user_roles ur ON ur.role_id = r.id
-            WHERE ur.user_id = ?
-        ');
-        $stmt->execute([$userId]);
-        
-        $user['roles'] = array_column($stmt->fetchAll(\PDO::FETCH_ASSOC), 'name');
-        
-        return $user;
-    }
-    
-    public function hasRole(int $userId, string $role): bool
-    {
-        $stmt = $this->connection->prepare('
-            SELECT COUNT(*) FROM user_roles ur
-            INNER JOIN roles r ON r.id = ur.role_id
-            WHERE ur.user_id = ? AND r.name = ?
-        ');
-        $stmt->execute([$userId, $role]);
-        
-        return (int) $stmt->fetchColumn() > 0;
-    }
-}
-```
-
-### Authorization Helper
-
-```php
-class AuthorizationService
-{
-    public function __construct(
-        private UserRepository $userRepo
-    ) {}
-    
-    public function can(int $userId, string $permission): bool
-    {
-        $stmt = $this->connection->prepare('
-            SELECT COUNT(*) FROM permissions p
-            INNER JOIN role_permissions rp ON rp.permission_id = p.id
-            INNER JOIN user_roles ur ON ur.role_id = rp.role_id
-            WHERE ur.user_id = ? AND p.name = ?
-        ');
-        $stmt->execute([$userId, $permission]);
-        
-        return (int) $stmt->fetchColumn() > 0;
-    }
-}
-```
-
----
-
-## Session-Based Authentication
-
-### Session Service
-
-```php
-class SessionService
-{
-    public function start(): void
-    {
-        if (session_status() === PHP_SESSION_NONE) {
-            session_start();
-        }
-    }
-    
-    public function set(string $key, mixed $value): void
-    {
-        $_SESSION[$key] = $value;
-    }
-    
-    public function get(string $key, mixed $default = null): mixed
-    {
-        return $_SESSION[$key] ?? $default;
-    }
-    
-    public function has(string $key): bool
-    {
-        return isset($_SESSION[$key]);
-    }
-    
-    public function remove(string $key): void
-    {
-        unset($_SESSION[$key]);
-    }
-    
-    public function destroy(): void
-    {
-        session_destroy();
-    }
-}
-```
-
----
-
-## Complete Example
-
-```php
-<?php
-// Register services in bootstrap.php
-
-$container->set(JwtService::class, function() {
-    return new JwtService(getenv('JWT_SECRET'));
-});
-
-$container->set(AuthService::class, function(Container $c) {
-    return new AuthService(
-        $c->get(UserRepository::class),
-        $c->get(JwtService::class)
-    );
-});
-
-// Usage in client
-// POST /auth/register
-{
-    "name": "Alice",
-    "email": "alice@example.com",
-    "password": "secret123"
-}
-
-// POST /auth/login
-{
-    "email": "alice@example.com",
-    "password": "secret123"
-}
-// Response: { "token": "eyJ0eXAiOiJKV1QiLCJhbGc..." }
-
-// GET /auth/me
-// Headers: Authorization: Bearer eyJ0eXAiOiJKV1QiLCJhbGc...
-// Response: { "id": 1, "name": "Alice", "email": "alice@example.com" }
-```
+- **Never pass raw decoded JSON directly to repositories** (mass assignment / privilege escalation). Bind payloads to typed DTOs with `Tusk\Validation` constraints or explicitly allowlist fields before persistence.
+- **Password hashing:** Always hash passwords with `password_hash($plain, PASSWORD_ARGON2ID)` (or `PASSWORD_DEFAULT`) and verify with `password_verify()`.
+- **Browser endpoints:** Protect state-changing cookie-authenticated forms with session-bound CSRF tokens (`hash_equals()`), configure strict CORS origin allowlists, and emit security headers (`X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy`).
+- **Secrets management:** Store `JWT_SECRET`, database credentials, and API keys in environment variables (`.env` locally, secret manager in production), never hardcoded in source control.

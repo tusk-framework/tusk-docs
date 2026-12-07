@@ -1,47 +1,53 @@
-# Micro (Microservices)
+# Cloud & Observability (`tusk-cloud`)
 
-The `tusk-micro` component provides utilities for cloud-native microservices.
+`tusk-cloud` provides production observability primitives for Tusk applications running on RoadRunner: health checks, Prometheus metrics, and Engine resilience reporting.
+
+---
 
 ## Health Checks
 
-Standard Kubernetes-style health endpoints:
+Implement `Tusk\Cloud\Health\HealthCheckInterface` and register checks with `Tusk\Cloud\Health\HealthCheckRegistry`:
 
 ```php
-use Tusk\Micro\Health\HealthCheckRegistry;
-use Tusk\Micro\Controller\HealthController;
+<?php
 
-$registry = new HealthCheckRegistry();
-$registry->register(new DatabaseCheck());
+declare(strict_types=1);
 
-$controller = new HealthController($registry);
-```
+namespace App\Health;
 
-**Endpoints:**
-- `/health/live` - Liveness probe (always UP)
-- `/health/ready` - Readiness probe (checks registry)
+use Doctrine\DBAL\Connection;
+use Tusk\Cloud\Health\HealthCheckInterface;
+use Tusk\Cloud\Health\HealthCheckResult;
 
-## Metrics
-
-Prometheus-compatible metrics:
-
-```php
-use Tusk\Micro\Metric\Prometheus;
-
-$metrics = new Prometheus();
-$metrics->counter('requests_total')->inc();
-```
-
-## RPC Interfaces
-
-Define gRPC-style service contracts:
-
-```php
-use Tusk\Micro\Rpc\RpcServiceInterface;
-
-interface UserServiceInterface extends RpcServiceInterface
+final class DatabaseHealthCheck implements HealthCheckInterface
 {
-    public function getUser(int $id): User;
+    public function __construct(private readonly Connection $connection) {}
+
+    public function name(): string
+    {
+        return 'database';
+    }
+
+    public function check(): HealthCheckResult
+    {
+        try {
+            $this->connection->executeQuery('SELECT 1');
+            return HealthCheckResult::healthy();
+        } catch (\Throwable $e) {
+            return HealthCheckResult::unhealthy($e->getMessage());
+        }
+    }
 }
 ```
 
-*Full documentation coming soon.*
+---
+
+## Metrics (`Prometheus`)
+
+`Tusk\Cloud\Metric\Prometheus` exposes counters and gauges formatted in the Prometheus text exposition format, which can be scraped from a metrics endpoint or aggregated alongside Tusk Engine's `/v1/metrics` control plane endpoint.
+
+---
+
+## Engine Resilience Reporting
+
+When `Tusk\Runtime` runs under `tusk-engine`, `EngineResilienceReporter` emits bounded, loopback-only resilience diagnostics (`http://127.0.0.1:<port>`) with bearer-token authentication and strict timeouts so RoadRunner worker health is visible to the Engine control plane without impacting request latency.
